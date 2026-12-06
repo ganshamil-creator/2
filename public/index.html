@@ -28,11 +28,13 @@
   <script src="vendor/mammoth.browser.min.js"></script>
   <script src="vendor/jszip.min.js"></script>
   <script src="vendor/pptxgen.min.js"></script>
+  <script src="app-config.js"></script>
   <!-- Firebase SDK -->
   <script type="module">
     import { initializeApp } from "https://www.gstatic.com/firebasejs/10.12.0/firebase-app.js";
-    import { getFirestore, doc, setDoc, getDoc, collection, getDocs, deleteDoc } from "https://www.gstatic.com/firebasejs/10.12.0/firebase-firestore.js";
+    import { getFirestore, doc, setDoc, getDoc, collection, getDocs, deleteDoc, updateDoc, deleteField } from "https://www.gstatic.com/firebasejs/10.12.0/firebase-firestore.js";
     import { getAuth, GoogleAuthProvider, signInWithPopup, signInWithRedirect, getRedirectResult, onAuthStateChanged, signOut } from "https://www.gstatic.com/firebasejs/10.12.0/firebase-auth.js";
+    import { initializeAppCheck, ReCaptchaEnterpriseProvider, getToken } from "https://www.gstatic.com/firebasejs/10.12.0/firebase-app-check.js";
   try { // try-catch после imports — защита от ошибок инициализации
 
     const firebaseConfig = {
@@ -48,6 +50,25 @@
     const db = getFirestore(app);
     const auth = getAuth(app);
     const provider = new GoogleAuthProvider();
+    const appCheckSiteKey = String(window.AI_HUB_PUBLIC_CONFIG?.appCheckSiteKey || "").trim();
+    let appCheck = null;
+    if(appCheckSiteKey){
+      appCheck = initializeAppCheck(app, {
+        provider: new ReCaptchaEnterpriseProvider(appCheckSiteKey),
+        isTokenAutoRefreshEnabled: true
+      });
+    }
+
+    window.getProxySecurityHeaders = async function(){
+      const currentUser = auth.currentUser;
+      if(!currentUser) throw new Error("Необходимо войти через Google для защищённого прокси");
+      const headers = {Authorization: "Bearer " + await currentUser.getIdToken()};
+      if(appCheck){
+        const appCheckResult = await getToken(appCheck, false);
+        if(appCheckResult?.token) headers["X-Firebase-AppCheck"] = appCheckResult.token;
+      }
+      return headers;
+    };
 
     let userId = null;
 
@@ -247,25 +268,43 @@
         return [];
       },
 
-      // Сохранить настройки
-      async saveSettings(keys, agentIds){
+      // Сохранить только несекретные настройки. API-ключи остаются в localStorage устройства.
+      async saveSettings(agentIds){
         try{
           await setDoc(doc(db, "users", userId, "settings", "main"), {
-            keys: JSON.stringify(keys),
             agentIds: JSON.stringify(agentIds),
             updatedAt: Date.now()
           });
         }catch(e){}
       },
 
+      // Одноразово переносит ключи из старого облачного документа на текущее устройство
+      // и сразу удаляет поле keys из Firestore. После миграции ключи больше не синхронизируются.
+      async migrateLegacyCloudKeys(settingsRef, data){
+        if(!data || !data.keys) return false;
+        try{
+          const legacyKeys = JSON.parse(data.keys || "{}");
+          const localKeys = JSON.parse(localStorage.getItem("ai_hub_keys_v2") || "{}");
+          const mergedKeys = {...legacyKeys, ...localKeys};
+          localStorage.setItem("ai_hub_keys_v2", JSON.stringify(mergedKeys));
+          await updateDoc(settingsRef, {keys: deleteField(), updatedAt: Date.now()});
+          console.info("🔐 Старые API-ключи перенесены локально и удалены из Firestore");
+          return true;
+        }catch(e){
+          console.error("Legacy key migration failed:", e);
+          return false;
+        }
+      },
+
       // Загрузить настройки
       async loadSettings(){
         try{
-          const snap = await getDoc(doc(db, "users", userId, "settings", "main"));
+          const settingsRef = doc(db, "users", userId, "settings", "main");
+          const snap = await getDoc(settingsRef);
           if(snap.exists()){
             const data = snap.data();
+            await this.migrateLegacyCloudKeys(settingsRef, data);
             return {
-              keys: data.keys?JSON.parse(data.keys):{},
               agentIds: data.agentIds?JSON.parse(data.agentIds):null
             };
           }
@@ -312,9 +351,6 @@
         window.cloudSync.loadMemory()
       ]);
       if(settings){
-        if(settings.keys && Object.keys(settings.keys).length>0){
-          localStorage.setItem("ai_hub_keys_v2", JSON.stringify(settings.keys));
-        }
         if(settings.agentIds){
           localStorage.setItem("active_agents", JSON.stringify(settings.agentIds));
         }
@@ -3598,10 +3634,14 @@ async function proxyFetch(url, headers, body, method){
   const ctrl = new AbortController();
   const t = setTimeout(() => ctrl.abort(), 150000);
   try {
+    if(typeof window.getProxySecurityHeaders !== "function"){
+      throw new Error("Защищённый прокси ещё не инициализирован");
+    }
+    const securityHeaders = await window.getProxySecurityHeaders();
     const r = await fetch(proxyUrl, {
       method: "POST", // это метод к САМОЙ Cloud Function — всегда POST, вне зависимости от upstream-метода
       signal: ctrl.signal,
-      headers: {"Content-Type":"application/json"},
+      headers: {"Content-Type":"application/json", ...securityHeaders},
       body: JSON.stringify({url, headers, body, method}) // method — это то, каким методом функция обратится к апстриму (GET/POST); по умолчанию POST, если не указан
     });
     clearTimeout(t);
@@ -4331,8 +4371,9 @@ async function transcribeWithWhisper(blob, filename, mimeType){
       rd.onerror=rej;
       rd.readAsDataURL(blob);
     });
+    const securityHeaders = await window.getProxySecurityHeaders();
     const r=await fetch(getProxyUrl(), {
-      method:"POST", headers:{"Content-Type":"application/json"},
+      method:"POST", headers:{"Content-Type":"application/json", ...securityHeaders},
       body: JSON.stringify({audioBase64:b64, filename:filename, mimeType:mimeType||"audio/mpeg", apiKey:gptKey, model:"whisper-1"})
     });
     const txt=await r.text();
@@ -7567,10 +7608,10 @@ function saveSettings(){
   // Автоматически включаем агентов если введён ключ
   // Отключаем если ключ удалён
   localStorage.setItem("active_agents",JSON.stringify(activeAgentIds));
-  // Сохраняем в облако
-  if(window.cloudSync) window.cloudSync.saveSettings(newKeys, activeAgentIds).catch(()=>{});
+  // В Firestore сохраняются только несекретные настройки агентов.
+  if(window.cloudSync) window.cloudSync.saveSettings(activeAgentIds).catch(()=>{});
   hideSettings();
-  showToast("✅ Настройки сохранены и синхронизированы!");
+  showToast("✅ Ключи сохранены только на этом устройстве; агенты синхронизированы");
 }
 
 function renderAgentToggles(){

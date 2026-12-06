@@ -1,69 +1,71 @@
 // functions/index.js
-//
-// Две HTTP Cloud Functions для Хаба 2:
-//
-// 1) proxy — универсальный исходящий прокси (замена api/proxy.js на Vercel).
-//    Принимает POST {url, headers, body, method}, проверяет url по белому списку
-//    разрешённых хостов AI-провайдеров, делает fetch и возвращает ответ.
-//    Используется хабом из браузера через относительный путь /api/proxy
-//    (Hosting rewrite направляет его сюда).
-//
-//    method (опционально, по умолчанию "POST") — метод, которым САМА функция
-//    обращается к апстриму. Добавлено 10.08.2026 для поддержки Gamma API:
-//    создание презентации — POST, а опрос статуса — GET без тела. Раньше
-//    метод к апстриму был жёстко зашит как "POST" всегда, из-за чего GET-запросы
-//    (например, поллинг) были невозможны в принципе — сам вызывающий код на
-//    фронтенде мог просить что угодно, но проксировался всегда как POST.
-//
-//    Дополнительно (14.10.2026): тот же путь принимает {audioBase64, filename, mimeType,
-//    apiKey, model} и пересылает запись в OpenAI Whisper как multipart (голосовой ввод).
-//
-// 2) samsungWebhook — приём данных от HC Webhook (Android-приложение на
-//    телефоне), конвертация формата Health Connect в формат хаба
-//    (wr.steps / wr.heartRate) и сохранение в тот же Firestore-документ,
-//    куда пишет сам хаб (users/{uid}/health/wearable, обёртка
-//    {__profiles, __allData}).
-//
-// ВАЖНО: admin.initializeApp() без аргументов — в среде Cloud Functions
-// учётные данные подхватываются автоматически (через сервис-аккаунт
-// функции), отдельный JSON-ключ или переменные окружения для этого
-// не нужны (в отличие от версии на Vercel).
+// Security-hardened HTTP functions for AI Hub.
+
+"use strict";
 
 const { onRequest } = require("firebase-functions/v2/https");
-const admin = require("firebase-admin");
+const { defineSecret, defineString } = require("firebase-functions/params");
+const { initializeApp, getApps } = require("firebase-admin/app");
+const { getFirestore } = require("firebase-admin/firestore");
+const { getAuth } = require("firebase-admin/auth");
+const { getAppCheck } = require("firebase-admin/app-check");
+const {
+  applyCors,
+  validateProxyPayload,
+  verifyFirebaseRequest,
+  verifyAppCheckRequest,
+  checkRateLimit,
+  verifyWebhookSecret,
+  processHealthWebhook,
+  validateHealthPayload
+} = require("./security");
 
-if (!admin.apps.length) {
-  admin.initializeApp();
+if (!getApps().length) initializeApp();
+const db = getFirestore();
+
+const samsungWebhookSecret = defineSecret("SAMSUNG_WEBHOOK_SECRET");
+const samsungTargetUid = defineString("SAMSUNG_TARGET_UID", { default: "" });
+const enforceAppCheck = defineString("ENFORCE_APP_CHECK", { default: "false" });
+
+const MAX_UPSTREAM_RESPONSE_BYTES = 10 * 1024 * 1024;
+
+function paramIsTrue(param) {
+  return String(param.value() || "").toLowerCase() === "true";
 }
-const db = admin.firestore();
 
-// ── Общие CORS-заголовки ───────────────────────────────────────
-function setCors(res) {
-  res.set("Access-Control-Allow-Origin", "*");
-  res.set("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
-  res.set("Access-Control-Allow-Headers", "Content-Type");
+function sendJsonOrText(res, status, text) {
+  res.status(status);
+  try {
+    res.json(JSON.parse(text));
+  } catch {
+    res.send(text);
+  }
+}
+
+function sendRateLimit(res, result) {
+  res.set("Retry-After", String(result.retryAfterSeconds));
+  res.status(429).json({
+    error: "Rate limit exceeded",
+    retryAfterSeconds: result.retryAfterSeconds
+  });
+}
+
+async function enforceLimit(res, key, limit, windowMs) {
+  const result = await checkRateLimit({ store: db, key, limit, windowMs });
+  if (!result.allowed) {
+    sendRateLimit(res, result);
+    return false;
+  }
+  return true;
 }
 
 // ════════════════════════════════════════════════════════════════
-// 1) PROXY — исходящий прокси к AI-провайдерам
+// 1) AUTHENTICATED OUTBOUND PROXY
 // ════════════════════════════════════════════════════════════════
-const ALLOWED_HOSTS = [
-  "api.anthropic.com", // оставлен на всякий случай, хотя основной агент 02.09.2026 переехал на GLM
-  "api.openai.com",
-  "generativelanguage.googleapis.com",
-  "api.perplexity.ai",
-  "api.moonshot.ai",
-  "api.moonshot.cn",
-  "api.kimi.ai",
-  "api.kimi.com",
-  "api.deepseek.com",
-  "public-api.gamma.app", // добавлено 10.08.2026 — генерация презентаций через Gamma API
-  "api.z.ai" // добавлено 02.09.2026 — GLM-5.3-Flash (Zhipu AI) заменил Claude как основной агент
-];
 
 exports.proxy = onRequest(
   {
-    cors: true,
+    cors: false,
     region: "us-central1",
     invoker: "public",
     timeoutSeconds: 180,
@@ -72,34 +74,64 @@ exports.proxy = onRequest(
     cpu: 1
   },
   async (req, res) => {
-    setCors(res);
+    const corsAllowed = applyCors(req, res);
+    if (!corsAllowed) {
+      res.status(403).json({ error: "Origin not allowed" });
+      return;
+    }
 
     if (req.method === "OPTIONS") {
       res.status(204).send("");
       return;
     }
-
-    if (req.method === "GET") {
-      res.status(200).json({ status: "ok", endpoint: "proxy" });
-      return;
-    }
-
     if (req.method !== "POST") {
       res.status(405).json({ error: "Method not allowed" });
       return;
     }
 
+    let user;
     try {
-      // ── Голосовой ввод (Whisper) ───────────────────────────────
-      // Whisper принимает только multipart/form-data, а обычный JSON-режим прокси ниже так не
-      // умеет. Браузер шлёт запись как base64 в {audioBase64, filename, mimeType, apiKey, model},
-      // а multipart-запрос к api.openai.com собираем здесь, на сервере. Это нужно, когда браузер
-      // не может обратиться к api.openai.com напрямую (например, с телефона в России).
-      // Добавлено 14.10.2026.
+      user = await verifyFirebaseRequest(req, getAuth());
+    } catch (error) {
+      res.status(401).json({ error: error.message });
+      return;
+    }
+
+    try {
+      const appCheckResult = await verifyAppCheckRequest(
+        req,
+        getAppCheck(),
+        paramIsTrue(enforceAppCheck)
+      );
+      if (!appCheckResult.valid) {
+        console.warn("proxy App Check monitor warning", {
+          uid: user.uid,
+          reason: appCheckResult.reason
+        });
+      }
+    } catch (error) {
+      res.status(401).json({ error: error.message });
+      return;
+    }
+
+    try {
+      const minuteAllowed = await enforceLimit(res, `proxy-minute:${user.uid}`, 20, 60_000);
+      if (!minuteAllowed) return;
+      const dailyAllowed = await enforceLimit(res, `proxy-day:${user.uid}`, 300, 24 * 60 * 60 * 1000);
+      if (!dailyAllowed) return;
+
+      // Whisper uses a separate, tighter limit because requests are large and billable.
       if (req.body && req.body.audioBase64) {
+        const audioAllowed = await enforceLimit(res, `whisper-minute:${user.uid}`, 5, 60_000);
+        if (!audioAllowed) return;
+
         const { audioBase64, filename, mimeType, apiKey, model } = req.body;
-        if (typeof audioBase64 !== "string" || !apiKey || typeof apiKey !== "string") {
+        if (typeof audioBase64 !== "string" || typeof apiKey !== "string" || !apiKey) {
           res.status(400).json({ error: { message: "Missing audioBase64 or apiKey" } });
+          return;
+        }
+        if (audioBase64.length > 34 * 1024 * 1024) {
+          res.status(413).json({ error: { message: "Encoded audio too large" } });
           return;
         }
         const buf = Buffer.from(audioBase64, "base64");
@@ -111,209 +143,169 @@ exports.proxy = onRequest(
           res.status(413).json({ error: { message: "Audio too large (max 24MB)" } });
           return;
         }
+
         const form = new FormData();
         form.append("file", new Blob([buf], { type: mimeType || "audio/webm" }), filename || "voice.webm");
         form.append("model", model || "whisper-1");
         const whisperResp = await fetch("https://api.openai.com/v1/audio/transcriptions", {
           method: "POST",
-          headers: { Authorization: "Bearer " + apiKey },
-          body: form
+          headers: { Authorization: `Bearer ${apiKey}` },
+          body: form,
+          redirect: "error",
+          signal: AbortSignal.timeout(170_000)
         });
         const whisperText = await whisperResp.text();
-        res.status(whisperResp.status);
-        try {
-          res.json(JSON.parse(whisperText));
-        } catch (e) {
-          res.send(whisperText);
-        }
+        sendJsonOrText(res, whisperResp.status, whisperText);
         return;
       }
 
-      const { url, headers, body, method } = req.body || {};
-      if (!url || typeof url !== "string") {
-        res.status(400).json({ error: "Missing url" });
-        return;
-      }
-
-      let parsed;
-      try {
-        parsed = new URL(url);
-      } catch (e) {
-        res.status(400).json({ error: "Invalid url" });
-        return;
-      }
-
-      if (!ALLOWED_HOSTS.includes(parsed.hostname)) {
-        res.status(403).json({ error: "Host not allowed: " + parsed.hostname });
-        return;
-      }
-
-      // Метод к АПСТРИМУ (не путать с req.method — тем, каким браузер обратился
-      // к самой Cloud Function, он всегда POST). По умолчанию "POST" — как было
-      // раньше для всех существующих вызовов, которые не передают method явно.
-      const upstreamMethod = (method ? String(method).toUpperCase() : "POST");
-
-      const fetchHeaders = headers || {};
+      const validated = validateProxyPayload(req.body || {});
       const fetchOptions = {
-        method: upstreamMethod,
-        headers: { "Content-Type": "application/json", ...fetchHeaders }
+        method: validated.method,
+        headers: {
+          "content-type": "application/json",
+          ...validated.headers
+        },
+        redirect: "manual",
+        signal: AbortSignal.timeout(170_000)
       };
-      // GET/HEAD не должны иметь тело — иначе fetch в Node бросит ошибку
-      if (body !== undefined && upstreamMethod !== "GET" && upstreamMethod !== "HEAD") {
-        fetchOptions.body = typeof body === "string" ? body : JSON.stringify(body);
+      if (validated.body !== undefined && validated.method !== "GET" && validated.method !== "HEAD") {
+        fetchOptions.body = typeof validated.body === "string"
+          ? validated.body
+          : JSON.stringify(validated.body);
       }
 
-      const upstream = await fetch(url, fetchOptions);
-      const text = await upstream.text();
-
-      res.status(upstream.status);
-      try {
-        res.json(JSON.parse(text));
-      } catch (e) {
-        res.send(text);
+      const upstream = await fetch(validated.url, fetchOptions);
+      const declaredLength = Number(upstream.headers.get("content-length") || 0);
+      if (declaredLength > MAX_UPSTREAM_RESPONSE_BYTES) {
+        res.status(502).json({ error: "Upstream response too large" });
+        return;
       }
-    } catch (err) {
-      console.error("proxy error:", err);
-      res.status(500).json({ error: err.message || "Proxy error" });
+      const responseBuffer = Buffer.from(await upstream.arrayBuffer());
+      if (responseBuffer.length > MAX_UPSTREAM_RESPONSE_BYTES) {
+        res.status(502).json({ error: "Upstream response too large" });
+        return;
+      }
+      sendJsonOrText(res, upstream.status, responseBuffer.toString("utf8"));
+    } catch (error) {
+      console.error("proxy error", { uid: user.uid, message: error.message });
+      const clientError = /Missing url|Invalid proxy|must use HTTPS|not allowed|too large|must be an object/.test(error.message);
+      const timeout = error.name === "TimeoutError" || error.name === "AbortError";
+      res.status(clientError ? 400 : timeout ? 504 : 502).json({
+        error: timeout ? "Proxy timeout" : error.message || "Proxy error"
+      });
     }
   }
 );
 
 // ════════════════════════════════════════════════════════════════
-// 2) SAMSUNG WEBHOOK — приём данных Health Connect
+// 2) SAMSUNG HEALTH CONNECT WEBHOOK
 // ════════════════════════════════════════════════════════════════
 
-// Секрет сравнивается с переменной окружения SAMSUNG_WEBHOOK_SECRET,
-// которая подставляется при деплое из functions/.env (см. GitHub Actions).
-function checkToken(req) {
-  const token = req.query.token;
-  const expected = process.env.SAMSUNG_WEBHOOK_SECRET;
-  return expected && token === expected;
-}
-
-// Берёт дату (YYYY-MM-DD) из ISO-строки времени
 function dateOf(iso) {
   if (!iso) return null;
   return String(iso).split("T")[0];
 }
 
-// Конвертирует payload от HC Webhook в формат wr.steps / wr.heartRate хаба
 function convertHealthConnectPayload(payload) {
   const wr = { steps: [], heartRate: [] };
-
-  // Шаги — суммируем по дате (берём дату конца интервала)
   const stepsByDate = {};
-  (payload.steps || []).forEach((s) => {
-    const d = dateOf(s.end_time || s.start_time);
-    if (!d || typeof s.count !== "number") return;
-    stepsByDate[d] = (stepsByDate[d] || 0) + s.count;
-  });
-  Object.keys(stepsByDate).forEach((d) => {
-    wr.steps.push({ date: d, value: stepsByDate[d], unit: "шаг/день" });
-  });
+  for (const step of payload.steps || []) {
+    const date = dateOf(step.end_time || step.start_time);
+    if (!date) continue;
+    stepsByDate[date] = (stepsByDate[date] || 0) + step.count;
+  }
+  for (const date of Object.keys(stepsByDate)) {
+    wr.steps.push({ date, value: stepsByDate[date], unit: "шаг/день" });
+  }
 
-  // Пульс — усредняем по дате
-  const hrByDate = {};
-  (payload.heart_rate || []).forEach((h) => {
-    const d = dateOf(h.time);
-    if (!d || typeof h.bpm !== "number") return;
-    if (!hrByDate[d]) hrByDate[d] = { sum: 0, count: 0 };
-    hrByDate[d].sum += h.bpm;
-    hrByDate[d].count++;
-  });
-  Object.keys(hrByDate).forEach((d) => {
-    const avg = Math.round(hrByDate[d].sum / hrByDate[d].count);
-    wr.heartRate.push({ date: d, value: avg, unit: "уд/мин" });
-  });
-
+  const heartRateByDate = {};
+  for (const item of payload.heart_rate || []) {
+    const date = dateOf(item.time);
+    if (!date) continue;
+    if (!heartRateByDate[date]) heartRateByDate[date] = { sum: 0, count: 0 };
+    heartRateByDate[date].sum += item.bpm;
+    heartRateByDate[date].count += 1;
+  }
+  for (const date of Object.keys(heartRateByDate)) {
+    const item = heartRateByDate[date];
+    wr.heartRate.push({
+      date,
+      value: Math.round(item.sum / item.count),
+      unit: "уд/мин"
+    });
+  }
   return wr;
 }
 
-// Сливает новые записи (по дате) в существующий массив, заменяя совпадения по дате
-function mergeByDate(existing, incoming) {
-  const arr = (existing || []).filter(
-    (e) => !incoming.some((n) => n.date === e.date)
-  );
-  return arr.concat(incoming).sort((a, b) => (a.date > b.date ? 1 : -1));
-}
-
 exports.samsungWebhook = onRequest(
-  { region: "us-central1", invoker: "public", timeoutSeconds: 60, memory: "256MiB" },
+  {
+    cors: false,
+    region: "us-central1",
+    invoker: "public",
+    timeoutSeconds: 60,
+    memory: "256MiB",
+    secrets: [samsungWebhookSecret]
+  },
   async (req, res) => {
-    setCors(res);
-
-    if (req.method === "OPTIONS") {
-      res.status(204).send("");
-      return;
-    }
-
-    if (req.method === "GET") {
-      res.status(200).json({ status: "ok", endpoint: "samsung-webhook" });
-      return;
-    }
-
     if (req.method !== "POST") {
       res.status(405).json({ error: "Method not allowed" });
       return;
     }
 
     try {
-      if (!checkToken(req)) {
-        res.status(401).json({ error: "Invalid token" });
+      const expectedSecret = samsungWebhookSecret.value();
+      if (!verifyWebhookSecret(req, expectedSecret)) {
+        res.status(401).json({ error: "Invalid webhook secret" });
         return;
       }
 
-      const uid = req.query.uid;
-      if (!uid || typeof uid !== "string") {
-        res.status(400).json({ error: "Missing uid" });
+      const uid = String(samsungTargetUid.value() || "").trim();
+      if (!uid) {
+        res.status(500).json({ error: "SAMSUNG_TARGET_UID is not configured" });
         return;
       }
 
-      const payload = req.body || {};
-      const incoming = convertHealthConnectPayload(payload);
-
-      const docRef = db
-        .collection("users")
-        .doc(uid)
-        .collection("health")
-        .doc("wearable");
-
-      const snap = await docRef.get();
-      let profiles = { me: { name: "Я", icon: "👤", age: 35, gender: "m", color: "#6366f1" } };
-      let allData = { me: { biomarkers: {}, wearable: {}, diary: {}, lastUpdated: null } };
-
-      if (snap.exists) {
-        const existing = snap.data();
-        try {
-          if (existing.__profiles) profiles = JSON.parse(existing.__profiles);
-        } catch (e) {}
-        try {
-          if (existing.__allData) allData = JSON.parse(existing.__allData);
-        } catch (e) {}
+      const contentType = String(req.get("Content-Type") || "").toLowerCase();
+      if (!contentType.startsWith("application/json")) {
+        res.status(415).json({ error: "Content-Type must be application/json" });
+        return;
+      }
+      const payloadBytes = Buffer.byteLength(JSON.stringify(req.body || {}), "utf8");
+      if (payloadBytes > 1_000_000) {
+        res.status(413).json({ error: "Webhook payload too large" });
+        return;
       }
 
-      if (!allData.me) allData.me = { biomarkers: {}, wearable: {}, diary: {}, lastUpdated: null };
-      if (!allData.me.wearable) allData.me.wearable = {};
+      const validation = validateHealthPayload(req.body || {});
+      if (!validation.valid) {
+        res.status(400).json({ error: validation.error });
+        return;
+      }
 
-      const wr = allData.me.wearable;
-      wr.steps = mergeByDate(wr.steps, incoming.steps);
-      wr.heartRate = mergeByDate(wr.heartRate, incoming.heartRate);
-      allData.me.lastUpdated = Date.now();
+      const limited = await enforceLimit(res, `samsung-webhook:${uid}`, 6, 60_000);
+      if (!limited) return;
 
-      await docRef.set({
-        __profiles: JSON.stringify(profiles),
-        __allData: JSON.stringify(allData),
-        ts: Date.now()
+      const incoming = convertHealthConnectPayload(req.body || {});
+      const docRef = db.collection("users").doc(uid).collection("health").doc("wearable");
+      const result = await processHealthWebhook({
+        store: db,
+        healthRef: docRef,
+        requestId: req.get("X-Request-Id"),
+        timestamp: req.get("X-Webhook-Timestamp"),
+        incoming
       });
 
       res.status(200).json({
         status: "ok",
+        duplicate: result.duplicate,
         stepsAdded: incoming.steps.length,
         heartRateAdded: incoming.heartRate.length
       });
-    } catch (err) {
-      console.error("samsungWebhook error:", err);
-      res.status(500).json({ error: err.message || "Webhook error" });
+    } catch (error) {
+      console.error("samsungWebhook error", { message: error.message });
+      const clientError = /request id|timestamp/.test(error.message);
+      res.status(clientError ? 400 : 500).json({ error: error.message || "Webhook error" });
     }
   }
 );

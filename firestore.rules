@@ -1,0 +1,78 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function isOwner(userId) {
+      return request.auth != null && request.auth.uid == userId;
+    }
+
+    function validAgentSettings() {
+      return request.resource.data.keys().hasOnly(['agentIds', 'updatedAt'])
+        && request.resource.data.agentIds is string
+        && request.resource.data.agentIds.size() <= 10000
+        && request.resource.data.updatedAt is int;
+    }
+
+    function validJsonDocument(maxSize) {
+      return request.resource.data.keys().hasOnly(['data', 'ts'])
+        && request.resource.data.data is string
+        && request.resource.data.data.size() <= maxSize
+        && request.resource.data.ts is int;
+    }
+
+    function validChat() {
+      return request.resource.data.keys().hasOnly(['data', 'updatedAt'])
+        && request.resource.data.data is string
+        && request.resource.data.data.size() <= 900000
+        && request.resource.data.updatedAt is int;
+    }
+
+    function validDeletedChats() {
+      return request.resource.data.keys().hasOnly(['ids', 'updatedAt'])
+        && request.resource.data.ids is list
+        && request.resource.data.ids.size() <= 5000
+        && request.resource.data.updatedAt is int;
+    }
+
+    match /users/{userId} {
+      allow read: if isOwner(userId);
+      allow write: if false;
+
+      match /settings/{documentId} {
+        allow read, delete: if isOwner(userId) && documentId == 'main';
+        allow create, update: if isOwner(userId)
+          && documentId == 'main'
+          && validAgentSettings();
+      }
+
+      match /chats/{chatId} {
+        allow read, delete: if isOwner(userId);
+        allow create, update: if isOwner(userId)
+          && chatId.size() <= 200
+          && validChat();
+      }
+
+      match /memory/{documentId} {
+        allow read, delete: if isOwner(userId) && documentId == 'main';
+        allow create, update: if isOwner(userId)
+          && documentId == 'main'
+          && validJsonDocument(900000);
+      }
+
+      match /health/{documentId} {
+        allow read, delete: if isOwner(userId)
+          && (documentId == 'biomarkers' || documentId == 'wearable');
+        allow create, update: if isOwner(userId)
+          && (documentId == 'biomarkers' || documentId == 'wearable')
+          && validJsonDocument(900000);
+      }
+
+      match /deleted/{documentId} {
+        allow read, delete: if isOwner(userId) && documentId == 'chats';
+        allow create, update: if isOwner(userId)
+          && documentId == 'chats'
+          && validDeletedChats();
+      }
+    }
+  }
+}
