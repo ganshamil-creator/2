@@ -13,13 +13,26 @@ jobs:
 
       - uses: actions/setup-node@v4
         with:
-          node-version: 20
+          node-version: 22
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+
+      - name: Install security test dependencies
+        run: npm ci
+
+      - name: Run unit and Firestore Rules tests
+        run: npm test
 
       - name: Install functions dependencies
-        run: npm install --prefix functions
+        run: npm ci --prefix functions
 
-      - name: Write functions/.env (secrets)
-        run: echo "SAMSUNG_WEBHOOK_SECRET=${{ secrets.SAMSUNG_WEBHOOK_SECRET }}" > functions/.env
+      - name: Write non-secret function parameters
+        run: |
+          echo "SAMSUNG_TARGET_UID=${{ vars.SAMSUNG_TARGET_UID }}" > functions/.env
+          echo "ENFORCE_APP_CHECK=${{ vars.ENFORCE_APP_CHECK || 'false' }}" >> functions/.env
 
       - name: Write service account key
         run: echo '${{ secrets.FIREBASE_SERVICE_ACCOUNT }}' > /tmp/gcp-key.json
