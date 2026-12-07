@@ -29,6 +29,7 @@
   <script src="vendor/jszip.min.js"></script>
   <script src="vendor/pptxgen.min.js"></script>
   <script src="app-config.js"></script>
+  <script src="sanitize.js"></script>
   <!-- Firebase SDK -->
   <script type="module">
     import { initializeApp } from "https://www.gstatic.com/firebasejs/10.12.0/firebase-app.js";
@@ -83,7 +84,7 @@
         // Обновляем кнопку авторизации
         const ab = document.getElementById("authBtn");
         if(ab){
-          ab.innerHTML = '<img src="'+(u.photoURL||"")+'" style="width:28px;height:28px;border-radius:50%;object-fit:cover" onerror="this.style.display=\'none\'"><span style="font-size:13px;font-weight:600">'+((u.displayName||u.email||"").split(" ")[0])+'</span>';
+          ab.innerHTML = '<img src="'+escAttr(safeImageUrl(u.photoURL))+'" style="width:28px;height:28px;border-radius:50%;object-fit:cover" onerror="this.style.display=\'none\'"><span style="font-size:13px;font-weight:600">'+escHtml((u.displayName||u.email||"").split(" ")[0])+'</span>';
           ab.onclick = ()=>{ if(confirm("Выйти из аккаунта?")) window.signOutGoogle(); };
         }
         setTimeout(()=>{ typeof showToast==="function" && showToast("✅ Вошёл как "+(u.displayName||u.email)); }, 500);
@@ -631,7 +632,7 @@
         <button onclick="document.getElementById('revealModal').style.display='none'" style="background:none;border:none;color:#6b7280;font-size:22px;line-height:1">✕</button>
       </div>
     </div>
-    <iframe id="revealFrame" style="flex:1;border:none;width:100%" sandbox="allow-scripts allow-same-origin"></iframe>
+    <iframe id="revealFrame" style="flex:1;border:none;width:100%" sandbox="allow-scripts allow-modals"></iframe>
   </div>
 </div>
 
@@ -761,7 +762,19 @@
 // ════════════════════════════════════════════════════════════════
 // HELPERS
 // ════════════════════════════════════════════════════════════════
-function escHtml(t){ return (t||"").replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;"); }
+// Fail-safe: if sanitize.js is missing we still escape text and drop images
+// rather than throwing on the first line of the app.
+var HubSanitize = window.HubSanitize || null;
+var escHtml = (HubSanitize && HubSanitize.escHtml) || function(t){
+  return String(t==null?"":t).replace(/&/g,"&amp;").replace(/</g,"&lt;")
+    .replace(/>/g,"&gt;").replace(/"/g,"&quot;").replace(/'/g,"&#39;");
+};
+var escAttr = (HubSanitize && HubSanitize.escAttr) || escHtml;
+var jsString = (HubSanitize && HubSanitize.jsString) || function(v){
+  return JSON.stringify(String(v==null?"":v)).replace(/</g,"\\u003c").replace(/>/g,"\\u003e");
+};
+var safeImageUrl = (HubSanitize && HubSanitize.safeImageUrl) || function(){ return ""; };
+var safeCssColor = (HubSanitize && HubSanitize.safeCssColor) || function(){ return "#6366f1"; };
 
 function renderMd(text){
   if(!text) return "";
@@ -774,7 +787,7 @@ function renderMd(text){
     let m;
     while((m = re.exec(block))) imgs.push({alt:m[1], url:m[2]});
     const grid = imgs.map(function(img){
-      return '<img src="'+img.url+'" alt="'+img.alt.replace(/"/g,"&quot;")+'" loading="lazy" style="width:100%;height:140px;object-fit:cover;border-radius:8px;display:block;background:#f1f5f9" onerror="this.style.display=\'none\'">';
+      return '<img src="'+safeImageUrl(img.url)+'" alt="'+escAttr(img.alt)+'" loading="lazy" style="width:100%;height:140px;object-fit:cover;border-radius:8px;display:block;background:#f1f5f9" onerror="this.style.display=\'none\'">';
     }).join("");
     const html = '<div style="display:grid;grid-template-columns:repeat(auto-fill,minmax(140px,1fr));gap:8px;margin:8px 0">'+grid+'</div>';
     const token = "\u0001IMG"+imgPlaceholders.length+"\u0001";
@@ -782,7 +795,7 @@ function renderMd(text){
     return token;
   });
   t = t.replace(/!\[([^\]]*)\]\(([^)]+)\)/g, function(full, alt, url){
-    const html = '<img src="'+url+'" alt="'+alt.replace(/"/g,"&quot;")+'" loading="lazy" style="max-width:100%;border-radius:8px;display:block;margin:8px 0" onerror="this.style.display=\'none\'">';
+    const html = '<img src="'+safeImageUrl(url)+'" alt="'+escAttr(alt)+'" loading="lazy" style="max-width:100%;border-radius:8px;display:block;margin:8px 0" onerror="this.style.display=\'none\'">';
     const token = "\u0001IMG"+imgPlaceholders.length+"\u0001";
     imgPlaceholders.push(html);
     return token;
@@ -1366,19 +1379,19 @@ var WEAR_METRICS = [
 function buildBioRows(){
   var h = "";
   BIO_GROUPS.forEach(function(grp){
-    h += '<div style="font-size:11px;font-weight:700;color:#6366f1;padding:4px 8px;background:#eff6ff;border-radius:6px;margin-bottom:5px;margin-top:10px">' + grp.g + '</div>';
+    h += '<div style="font-size:11px;font-weight:700;color:#6366f1;padding:4px 8px;background:#eff6ff;border-radius:6px;margin-bottom:5px;margin-top:10px">' + escHtml(grp.g) + '</div>';
     h += '<table style="width:100%;border-collapse:collapse;margin-bottom:4px">';
     grp.items.forEach(function(bm){
       var vals = window.healthData.biomarkers[bm.n] || [];
       var last = vals.length ? vals[vals.length-1] : null;
       var cnt = vals.length > 1 ? ('<span style="color:#4f46e5;cursor:pointer;font-size:11px" onclick="hTab(\'trends\')">' + vals.length + 'x 📈</span>') : "";
-      var delBtn = last ? '<button onclick="deleteBiomarker(\''+bm.n+'\',\''+last.date+'\',\'all\')" style="background:none;border:none;color:#ef4444;font-size:13px;cursor:pointer;padding:1px 4px" title="Удалить все записи">🗑</button>' : '';
+      var delBtn = last ? '<button onclick="deleteBiomarker('+escAttr(jsString(bm.n))+','+escAttr(jsString(last.date))+',&quot;all&quot;)" style="background:none;border:none;color:#ef4444;font-size:13px;cursor:pointer;padding:1px 4px" title="Удалить все записи">🗑</button>' : '';
       var dateCell = last
-        ? '<input type="date" value="'+last.date+'" onchange="updateBiomarkerDate(\''+bm.n.replace(/'/g,"\\'")+'\',\''+last.date+'\',this.value)" style="font-size:11px;color:#6b7280;padding:2px 4px;border:1px solid #e2e8f0;border-radius:4px;width:118px">'
+        ? '<input type="date" value="'+escAttr(last.date)+'" onchange="updateBiomarkerDate('+escAttr(jsString(bm.n))+','+escAttr(jsString(last.date))+',this.value)" style="font-size:11px;color:#6b7280;padding:2px 4px;border:1px solid #e2e8f0;border-radius:4px;width:118px">'
           + (last.dateGuessed ? '<span title="Дата не найдена в документе — подставлена автоматически, проверь и поправь" style="margin-left:3px">⚠️</span>' : '')
         : '—';
-      h += '<tr><td style="padding:4px 8px;font-size:12px;color:#334155;width:45%"><b>' + bm.n + '</b></td>';
-      h += '<td style="padding:4px 4px"><input type="number" step="0.01" id="bio_' + bm.n.replace(/\s/g,"_") + '" data-original="' + (last?last.value:"") + '" data-origdate="' + (last?last.date:"") + '" placeholder="' + bm.u + '" value="' + (last?last.value:"") + '" style="width:85px;padding:4px;border:1px solid #e2e8f0;border-radius:5px;font-size:12px"></td>';
+      h += '<tr><td style="padding:4px 8px;font-size:12px;color:#334155;width:45%"><b>' + escHtml(bm.n) + '</b></td>';
+      h += '<td style="padding:4px 4px"><input type="number" step="0.01" id="' + escAttr('bio_' + bm.n.replace(/\s/g,"_")) + '" data-original="' + escAttr(last?last.value:"") + '" data-origdate="' + escAttr(last?last.date:"") + '" placeholder="' + escAttr(bm.u) + '" value="' + escAttr(last?last.value:"") + '" style="width:85px;padding:4px;border:1px solid #e2e8f0;border-radius:5px;font-size:12px"></td>';
       h += '<td style="padding:4px">' + dateCell + '</td>';
       h += '<td style="padding:4px">' + cnt + ' ' + delBtn + '</td></tr>';
     });
@@ -1395,7 +1408,7 @@ function buildBioRows(){
     Object.keys(categorized).forEach(function(catName){
       var names = categorized[catName];
       if(!names.length) return;
-      h += '<div style="font-size:11px;font-weight:700;color:#16a34a;padding:4px 8px;background:#f0fdf4;border-radius:6px;margin-bottom:5px;margin-top:10px">' + catName + ' <span style="color:#86efac;font-weight:400">(из загруженных документов)</span></div>';
+      h += '<div style="font-size:11px;font-weight:700;color:#16a34a;padding:4px 8px;background:#f0fdf4;border-radius:6px;margin-bottom:5px;margin-top:10px">' + escHtml(catName) + ' <span style="color:#86efac;font-weight:400">(из загруженных документов)</span></div>';
       h += '<table style="width:100%;border-collapse:collapse;margin-bottom:4px">';
       names.forEach(function(name){
         var vals = window.healthData.biomarkers[name] || [];
@@ -1403,16 +1416,16 @@ function buildBioRows(){
         if(!last) return;
         var isQual = typeof last.value !== "number";
         var cnt = vals.length > 1 ? ('<span style="color:#4f46e5;cursor:pointer;font-size:11px" onclick="hTab(\'trends\')">' + vals.length + 'x 📈</span>') : "";
-        var delBtn = '<button onclick="deleteBiomarker(\''+name.replace(/'/g,"\\'")+'\',\''+last.date+'\',\'all\')" style="background:none;border:none;color:#ef4444;font-size:13px;cursor:pointer;padding:1px 4px" title="Удалить все записи">🗑</button>';
+        var delBtn = '<button onclick="deleteBiomarker('+escAttr(jsString(name))+','+escAttr(jsString(last.date))+',&quot;all&quot;)" style="background:none;border:none;color:#ef4444;font-size:13px;cursor:pointer;padding:1px 4px" title="Удалить все записи">🗑</button>';
         var valueDisplay = isQual
           ? '<span style="font-size:12px;font-weight:600;color:#475569">' + escHtml(last.qualitative||"") + '</span>'
-          : '<span style="font-size:12px;font-weight:600;color:#1e293b">' + last.value + ' ' + (last.unit||"") + '</span>';
+          : '<span style="font-size:12px;font-weight:600;color:#1e293b">' + escHtml(last.value) + ' ' + escHtml(last.unit||"") + '</span>';
         var rangeText = isQual ? "" : getBioRangeText(name, last.docNorm);
-        var dateInput = '<input type="date" value="'+last.date+'" onchange="updateBiomarkerDate(\''+name.replace(/'/g,"\\'")+'\',\''+last.date+'\',this.value)" style="font-size:11px;color:#6b7280;padding:2px 4px;border:1px solid #e2e8f0;border-radius:4px;width:118px">'
+        var dateInput = '<input type="date" value="'+escAttr(last.date)+'" onchange="updateBiomarkerDate('+escAttr(jsString(name))+','+escAttr(jsString(last.date))+',this.value)" style="font-size:11px;color:#6b7280;padding:2px 4px;border:1px solid #e2e8f0;border-radius:4px;width:118px">'
           + (last.dateGuessed ? '<span title="Дата не найдена в документе — подставлена автоматически, проверь и поправь" style="margin-left:3px">⚠️</span>' : '');
-        h += '<tr><td style="padding:4px 8px;font-size:12px;color:#334155;width:40%"><b>' + name + '</b></td>';
+        h += '<tr><td style="padding:4px 8px;font-size:12px;color:#334155;width:40%"><b>' + escHtml(name) + '</b></td>';
         h += '<td style="padding:4px 4px">' + valueDisplay + '</td>';
-        h += '<td style="padding:4px;font-size:11px;color:#94a3b8;white-space:nowrap">' + (rangeText||"—") + '</td>';
+        h += '<td style="padding:4px;font-size:11px;color:#94a3b8;white-space:nowrap">' + escHtml(rangeText||"—") + '</td>';
         h += '<td style="padding:4px">' + dateInput + '</td>';
         h += '<td style="padding:4px">' + cnt + ' ' + delBtn + '</td></tr>';
       });
@@ -1458,7 +1471,7 @@ function buildWearRows(){
     h += '<span style="font-size:18px">' + m.i + '</span>';
     h += '<div style="flex:1;font-size:12px"><b>' + m.n + '</b><br><span style="font-size:10px;color:#94a3b8">' + m.u + '</span></div>';
     h += '<input type="number" step="0.1" id="wear_' + m.k + '" data-original="' + (last?last.value:"") + '" value="' + (last?last.value:"") + '" placeholder="" style="width:80px;padding:4px;border:1px solid #e2e8f0;border-radius:5px;font-size:12px">';
-    h += '<span style="font-size:10px;color:#6b7280;width:65px">' + (last?"от "+last.date:"") + '</span></div>';
+    h += '<span style="font-size:10px;color:#6b7280;width:65px">' + (last?"от "+escHtml(last.date):"") + '</span></div>';
   });
   return h;
 }
@@ -1466,7 +1479,7 @@ function buildWearRows(){
 function buildVaultList(){
   var docs = getProfileVault();
   var p = FAMILY_PROFILES[activeProfile] || {name:"Я"};
-  var h = '<div style="font-size:13px;font-weight:700;color:#15803d;margin-bottom:10px">📂 Health Vault — ' + p.name + '</div>';
+  var h = '<div style="font-size:13px;font-weight:700;color:#15803d;margin-bottom:10px">📂 Health Vault — ' + escHtml(p.name) + '</div>';
   if(!docs.length){
     h += '<div style="color:#94a3b8;font-size:13px;padding:20px 0;text-align:center">Нет загруженных документов.<br>Нажми "📂 Загрузить в Health Vault" в панели Health.</div>';
     return h;
@@ -1572,7 +1585,7 @@ function buildSamsungTab(){
       if(!vals || !vals.length) return;
       var last = vals[vals.length-1];
       var displayValue = typeof last.value === "number" && last.value > 999 ? last.value.toLocaleString() : last.value;
-      h += '<div>' + m.i + ' ' + m.n + ': <b>' + vals.length + (vals.length===1?' запись':' дней/записей') + '</b> · последнее: ' + displayValue + ' ' + (m.u||'') + ' (' + last.date + ')</div>';
+      h += '<div>' + m.i + ' ' + escHtml(m.n) + ': <b>' + vals.length + (vals.length===1?' запись':' дней/записей') + '</b> · последнее: ' + escHtml(displayValue) + ' ' + escHtml(m.u||'') + ' (' + escHtml(last.date) + ')</div>';
     });
     h += '</div>';
   }
@@ -1602,7 +1615,7 @@ function buildTrendHtml(){
     var mx = Math.max.apply(null, vals.map(function(v){return v.value;}));
     var rng = mx - mn || 1;
     h += '<div style="margin-bottom:14px;background:#f8fafc;border-radius:10px;padding:12px">';
-    h += '<div style="font-size:13px;font-weight:700;color:#1e293b;margin-bottom:8px">' + name + '</div>';
+    h += '<div style="font-size:13px;font-weight:700;color:#1e293b;margin-bottom:8px">' + escHtml(name) + '</div>';
     h += '<div style="display:flex;align-items:flex-end;gap:3px;height:60px;margin-bottom:5px">';
     vals.forEach(function(v, i){
       var h2 = Math.round(((v.value-mn)/rng)*50)+10;
@@ -1614,7 +1627,7 @@ function buildTrendHtml(){
     });
     h += '</div><div style="display:flex;gap:3px">';
     vals.forEach(function(v){
-      h += '<div style="flex:1;font-size:9px;color:#94a3b8;text-align:center">' + v.date.slice(5) + '</div>';
+      h += '<div style="flex:1;font-size:9px;color:#94a3b8;text-align:center">' + escHtml(String(v.date).slice(5)) + '</div>';
     });
     h += '</div></div>';
   });
@@ -1624,11 +1637,11 @@ function buildTrendHtml(){
     qualitativeKeys.forEach(function(name){
       var vals = (window.healthData.biomarkers[name]||[]).filter(function(v){ return typeof v.value !== "number"; });
       h += '<div style="margin-bottom:10px;background:#f8fafc;border-radius:10px;padding:10px 12px">';
-      h += '<div style="font-size:13px;font-weight:700;color:#1e293b;margin-bottom:6px">' + name + '</div>';
+      h += '<div style="font-size:13px;font-weight:700;color:#1e293b;margin-bottom:6px">' + escHtml(name) + '</div>';
       vals.forEach(function(v){
         h += '<div style="display:flex;justify-content:space-between;font-size:12px;padding:2px 0;border-bottom:1px solid #f1f5f9">';
         h += '<span style="color:#475569">' + escHtml(v.qualitative||"") + '</span>';
-        h += '<span style="color:#94a3b8;font-size:11px">' + v.date + '</span></div>';
+        h += '<span style="color:#94a3b8;font-size:11px">' + escHtml(v.date) + '</span></div>';
       });
       h += '</div>';
     });
@@ -2113,7 +2126,7 @@ function openDiary(){
       +'<td style="padding:5px;text-align:center">'+sliderEmoji("energy",e.energy)+'</td>'
       +'<td style="padding:5px;text-align:center">'+sliderEmoji("sleep",e.sleep)+'</td>'
       +'<td style="padding:5px;text-align:center">'+sliderEmoji("stress",e.stress)+'</td>'
-      +'<td style="padding:5px;font-size:11px;color:#475569;max-width:150px;overflow:hidden">'+((e.notes||"").slice(0,30))+'</td>'
+      +'<td style="padding:5px;font-size:11px;color:#475569;max-width:150px;overflow:hidden">'+escHtml((e.notes||"").slice(0,30))+'</td>'
       +'</tr>';
   }).join("");
 
@@ -2241,8 +2254,8 @@ function openBioAge(){
     return arr.map(function(l){
       return '<div style="display:flex;align-items:center;gap:6px;padding:4px 0">'
         +'<span>'+l.status.emoji+'</span>'
-        +'<span style="font-size:12px;color:#334155;flex:1">'+l.name+'</span>'
-        +'<span style="font-size:12px;font-weight:600;color:'+l.status.color+'">'+l.value+' ('+l.status.label+')</span>'
+        +'<span style="font-size:12px;color:#334155;flex:1">'+escHtml(l.name)+'</span>'
+        +'<span style="font-size:12px;font-weight:600;color:'+safeCssColor(l.status.color)+'">'+escHtml(l.value)+' ('+escHtml(l.status.label)+')</span>'
         +'</div>';
     }).join("");
   };
@@ -2330,10 +2343,10 @@ function exportHealthPDF(){
     var last = vals[vals.length-1];
     var st = getBioStatus(name, last.value);
     return '<tr style="border-bottom:1px solid #e2e8f0">'
-      +'<td style="padding:7px 10px;font-size:13px">'+name+'</td>'
-      +'<td style="padding:7px 10px;font-size:13px;font-weight:700;color:'+st.color+'">'+last.value+' '+last.unit+'</td>'
+      +'<td style="padding:7px 10px;font-size:13px">'+escHtml(name)+'</td>'
+      +'<td style="padding:7px 10px;font-size:13px;font-weight:700;color:'+safeCssColor(st.color)+'">'+escHtml(last.value)+' '+escHtml(last.unit)+'</td>'
       +'<td style="padding:7px 10px;font-size:13px;color:'+st.color+'">'+st.emoji+' '+st.label+'</td>'
-      +'<td style="padding:7px 10px;font-size:12px;color:#6b7280">'+last.date+'</td>'
+      +'<td style="padding:7px 10px;font-size:12px;color:#6b7280">'+escHtml(last.date)+'</td>'
       +'</tr>';
   }).join("");
 
@@ -2437,9 +2450,9 @@ function showReminders(){
     var color = days > 180 ? "#dc2626" : days > 90 ? "#f59e0b" : "#16a34a";
     return '<div style="display:flex;align-items:center;gap:8px;padding:6px 0;border-bottom:1px solid #f1f5f9">'
       +'<div style="width:10px;height:10px;border-radius:50%;background:'+color+'"></div>'
-      +'<div style="flex:1;font-size:13px">'+name+'</div>'
+      +'<div style="flex:1;font-size:13px">'+escHtml(name)+'</div>'
       +'<div style="font-size:12px;color:'+color+';font-weight:600">'+days+' дн.</div>'
-      +'<div style="font-size:11px;color:#6b7280">'+vals[vals.length-1].date+'</div>'
+      +'<div style="font-size:11px;color:#6b7280">'+escHtml(vals[vals.length-1].date)+'</div>'
       +'</div>';
   }).filter(Boolean).join("");
 
@@ -2934,7 +2947,7 @@ function switchProfile(id){
       var el = document.createElement("div");
       el.className = "fade";
       el.style.cssText = "background:linear-gradient(135deg,#f0fdf4,#dcfce7);border:1px solid #4ade8033;border-radius:14px;padding:12px 14px;";
-      el.innerHTML = "<div style='font-size:14px;font-weight:700;color:#15803d'>" + (p.icon||"👤") + " " + p.name + " — новый профиль</div>"
+      el.innerHTML = "<div style='font-size:14px;font-weight:700;color:#15803d'>" + escHtml(p.icon||"👤") + " " + escHtml(p.name) + " — новый профиль</div>"
         + "<div style='font-size:13px;color:#166534;margin-top:4px'>История чатов этого профиля пуста. Задай вопрос или загрузи анализы.</div>";
       msgsEl.appendChild(el);
     }
@@ -2952,19 +2965,19 @@ function updateProfileUI(){
     var isActive = id === activeProfile;
     var wrap = document.createElement("div");
     wrap.style.cssText = "display:inline-flex;align-items:center;border-radius:7px;overflow:hidden;"
-      + (isActive ? "border:2px solid "+p.color+";" : "border:1px solid #e2e8f0;");
+      + (isActive ? "border:2px solid "+safeCssColor(p.color)+";" : "border:1px solid #e2e8f0;");
     // Profile button
     var btn = document.createElement("button");
     btn.style.cssText = "padding:4px 10px;border:none;font-size:12px;cursor:pointer;font-weight:600;"
-      + (isActive ? "background:"+p.color+";color:#fff;" : "background:#f1f5f9;color:#475569;");
-    btn.innerHTML = p.icon + " " + p.name;
+      + (isActive ? "background:"+safeCssColor(p.color)+";color:#fff;" : "background:#f1f5f9;color:#475569;");
+    btn.innerHTML = escHtml(p.icon) + " " + escHtml(p.name);
     btn.onclick = function(){ switchProfile(id); };
     wrap.appendChild(btn);
     // Delete button (не показываем для "me")
     if(id !== "me"){
       var del = document.createElement("button");
       del.style.cssText = "padding:4px 6px;border:none;border-left:1px solid rgba(0,0,0,.1);font-size:11px;cursor:pointer;"
-        + (isActive ? "background:"+p.color+";color:rgba(255,255,255,.8);" : "background:#f1f5f9;color:#94a3b8;");
+        + (isActive ? "background:"+safeCssColor(p.color)+";color:rgba(255,255,255,.8);" : "background:#f1f5f9;color:#94a3b8;");
       del.textContent = "✕";
       del.title = "Удалить " + p.name;
       del.onclick = function(e){ e.stopPropagation(); deleteProfile(id); };
@@ -2974,7 +2987,7 @@ function updateProfileUI(){
     if(id !== "me" || true){
       var edit = document.createElement("button");
       edit.style.cssText = "padding:4px 6px;border:none;border-left:1px solid rgba(0,0,0,.1);font-size:11px;cursor:pointer;"
-        + (isActive ? "background:"+p.color+";color:rgba(255,255,255,.8);" : "background:#f1f5f9;color:#94a3b8;");
+        + (isActive ? "background:"+safeCssColor(p.color)+";color:rgba(255,255,255,.8);" : "background:#f1f5f9;color:#94a3b8;");
       edit.textContent = "✏️";
       edit.title = "Изменить профиль";
       (function(pid){ edit.onclick = function(e){ e.stopPropagation(); openEditProfile(pid); }; })(id);
@@ -3025,9 +3038,9 @@ function openEditProfile(id){
     + '<button onclick="closeEditProfile()" style="background:none;border:none;color:#fff;font-size:20px;cursor:pointer">✕</button></div>'
     + '<div style="padding:16px;display:flex;flex-direction:column;gap:12px">'
     + '<div><label style="font-size:12px;font-weight:600;color:#475569;display:block;margin-bottom:4px">Имя</label>'
-    + '<input id="epName" type="text" value="' + p.name + '" style="width:100%;padding:8px 10px;border:1px solid #e2e8f0;border-radius:8px;font-size:14px"></div>'
+    + '<input id="epName" type="text" value="' + escAttr(p.name) + '" style="width:100%;padding:8px 10px;border:1px solid #e2e8f0;border-radius:8px;font-size:14px"></div>'
     + '<div><label style="font-size:12px;font-weight:600;color:#475569;display:block;margin-bottom:4px">Возраст</label>'
-    + '<input id="epDob" type="date" value="' + (p.dob||"") + '" style="width:100%;padding:8px 10px;border:1px solid #e2e8f0;border-radius:8px;font-size:14px"></div>'
+    + '<input id="epDob" type="date" value="' + escAttr(p.dob||"") + '" style="width:100%;padding:8px 10px;border:1px solid #e2e8f0;border-radius:8px;font-size:14px"></div>'
     + '<div><label style="font-size:12px;font-weight:600;color:#475569;display:block;margin-bottom:6px">Пол</label>'
     + '<div style="display:flex;gap:8px">'
     + '<button id="epM" onclick="epSetM()" style="flex:1;padding:8px;border:' + (p.gender!=="f" ? "2px solid #6366f1" : "1px solid #e2e8f0") + ';border-radius:8px;background:' + (p.gender!=="f" ? "#eff6ff" : "#fff") + ';color:' + (p.gender!=="f" ? "#4f46e5" : "#475569") + ';font-size:13px;font-weight:600;cursor:pointer">👨 Мужской</button>'
@@ -3379,7 +3392,7 @@ async function searchPubMed(){
 
       resultsEl.innerHTML = (resultsEl.querySelector('.pulse') ? '' : resultsEl.innerHTML) + block;
     }catch(e){
-      resultsEl.innerHTML += '<div style="color:#dc2626;font-size:12px;padding:8px">❌ Ошибка поиска для ' + item.name + ': ' + e.message + '</div>';
+      resultsEl.innerHTML += '<div style="color:#dc2626;font-size:12px;padding:8px">❌ Ошибка поиска для ' + escHtml(item.name) + ': ' + escHtml(e.message) + '</div>';
     }
   }
 
@@ -4663,7 +4676,7 @@ function handleHealthVaultUpload(files){
           card.style.cssText="background:#f0fdf4;border:1px solid #4ade80;border-radius:12px;padding:12px 14px;";
           card.innerHTML="<div style='display:flex;align-items:center;gap:8px;margin-bottom:8px'>"
             +"<span style='font-size:20px'>"+medType.icon+"</span>"
-            +"<div style='flex:1'><div style='font-size:13px;font-weight:700;color:#15803d'>"+file.name+"</div>"
+            +"<div style='flex:1'><div style='font-size:13px;font-weight:700;color:#15803d'>"+escHtml(file.name)+"</div>"
             +"<div style='font-size:11px;color:#6b7280'>"+medType.type+" · Vision AI</div></div>"
             +'<button onclick="deleteHealthCard(\'"+cardId+"\')" style="background:none;border:none;color:#ef4444;font-size:16px;cursor:pointer;padding:2px 6px;border-radius:4px;flex-shrink:0" title="Удалить">🗑</button>'
             +"</div>"
@@ -4832,7 +4845,7 @@ async function extractFromImageWithVision(apiKey, filename, b64, mimeType, docTy
       }
     }
   }catch(err){
-    if(statusEl) statusEl.innerHTML="<span style='color:#f59e0b'>⚠️ "+err.message+"</span>";
+    if(statusEl) statusEl.innerHTML="<span style='color:#f59e0b'>⚠️ "+escHtml(err.message)+"</span>";
   }
 }
 
@@ -4953,7 +4966,7 @@ function processVaultFile(filename, text, claudeKey){
         card.style.cssText = "background:#f0fdf4;border:1px solid #4ade80;border-radius:12px;padding:12px 14px;";
         card.innerHTML = "<div style='display:flex;align-items:center;gap:8px;margin-bottom:8px'>"
           + "<span style='font-size:20px'>"+medType.icon+"</span>"
-          + "<div style='flex:1'><div style='font-size:13px;font-weight:700;color:#15803d'>"+file.name+"</div>"
+          + "<div style='flex:1'><div style='font-size:13px;font-weight:700;color:#15803d'>"+escHtml(filename)+"</div>"
           + "<div style='font-size:11px;color:#6b7280'>"+medType.type+" · Сохранён в Vault</div></div>"
           + '<button onclick="deleteHealthCard(\'"+cardId+"\')" style="background:none;border:none;color:#ef4444;font-size:16px;cursor:pointer;padding:2px 6px;border-radius:4px;flex-shrink:0" title="Удалить">🗑</button>'
           + "</div>"
@@ -5068,16 +5081,16 @@ function saveParsedBiomarkers(markers, cardId, fallbackDocDate){
       var range = getBioRangeText(m.name, docNorm);
       return "<div style='display:flex;align-items:center;gap:6px;padding:2px 0'>"
         +"<span>"+st.emoji+"</span>"
-        +"<span style='font-size:12px;color:#334155;flex:1'>"+m.name+"</span>"
-        +"<span style='font-size:12px;font-weight:700;color:"+st.color+"'>"+m.value+" "+(m.unit||"")+"</span>"
-        +"<span style='font-size:11px;color:#94a3b8;min-width:90px;text-align:right'>"+(range||"—")+"</span>"
+        +"<span style='font-size:12px;color:#334155;flex:1'>"+escHtml(m.name)+"</span>"
+        +"<span style='font-size:12px;font-weight:700;color:"+safeCssColor(st.color)+"'>"+escHtml(m.value)+" "+escHtml(m.unit||"")+"</span>"
+        +"<span style='font-size:11px;color:#94a3b8;min-width:90px;text-align:right'>"+escHtml(range||"—")+"</span>"
         +"</div>";
     }
     // Качественный результат — нейтральная иконка, текст результата вместо числа
     return "<div style='display:flex;align-items:center;gap:6px;padding:2px 0'>"
       +"<span>📋</span>"
-      +"<span style='font-size:12px;color:#334155;flex:1'>"+m.name+"</span>"
-      +"<span style='font-size:12px;font-weight:700;color:#475569'>"+m.qualitative+"</span>"
+      +"<span style='font-size:12px;color:#334155;flex:1'>"+escHtml(m.name)+"</span>"
+      +"<span style='font-size:12px;font-weight:700;color:#475569'>"+escHtml(m.qualitative)+"</span>"
       +"<span style='font-size:11px;color:#94a3b8;min-width:90px;text-align:right'>—</span>"
       +"</div>";
   }).join("");
@@ -5135,7 +5148,7 @@ async function extractBiomarkersWithAI(apiKey, filename, text, docType, cardId){
   } catch(err){
     if(statusEl){
       statusEl.innerHTML = "<span style='color:#f59e0b'>⚠️ Не удалось извлечь показатели автоматически. Введи вручную в 📊 Мои данные → 🧬 Анализы</span>"
-        + "<br><span style='font-size:10px;color:#94a3b8'>"+err.message+"</span>";
+        + "<br><span style='font-size:10px;color:#94a3b8'>"+escHtml(err.message)+"</span>";
     }
   }
 }
@@ -6536,8 +6549,8 @@ async function openGamma(turnId){
           '<div style="text-align:center">'
           + '<div style="font-size:32px;margin-bottom:10px">✅</div>'
           + '<div style="font-weight:700;color:#1e293b;margin-bottom:14px">Презентация готова!</div>'
-          + '<a href="'+poll.gammaUrl+'" target="_blank" style="display:block;padding:10px;background:#7c3aed;color:#fff;border-radius:8px;font-size:13px;text-decoration:none;margin-bottom:8px;font-weight:600">🔗 Открыть в Gamma</a>'
-          + (poll.exportUrl ? '<a href="'+poll.exportUrl+'" target="_blank" style="display:block;padding:10px;background:#f1f5f9;color:#1e293b;border-radius:8px;font-size:13px;text-decoration:none;margin-bottom:8px;font-weight:600">⬇️ Скачать PPTX</a>' : "")
+          + '<a href="'+escAttr(poll.gammaUrl)+'" target="_blank" rel="noopener noreferrer" style="display:block;padding:10px;background:#7c3aed;color:#fff;border-radius:8px;font-size:13px;text-decoration:none;margin-bottom:8px;font-weight:600">🔗 Открыть в Gamma</a>'
+          + (poll.exportUrl ? '<a href="'+escAttr(poll.exportUrl)+'" target="_blank" rel="noopener noreferrer" style="display:block;padding:10px;background:#f1f5f9;color:#1e293b;border-radius:8px;font-size:13px;text-decoration:none;margin-bottom:8px;font-weight:600">⬇️ Скачать PPTX</a>' : "")
           + '<button onclick="closeGammaProgressModal()" style="margin-top:6px;padding:6px 14px;background:transparent;border:none;color:#94a3b8;font-size:12px;cursor:pointer">Закрыть</button>'
           + '</div>'
         );
@@ -6753,7 +6766,17 @@ function showRevealModal(html, title){
 }
 
 function openRevealNewTab(){
-  if(window._revealHtml){const w=window.open("","_blank");if(w){w.document.write(window._revealHtml);w.document.close();}}
+  if(!window._revealHtml) return;
+  // The model HTML is passed as a JSON string into a sandboxed child frame,
+  // so it never executes in this origin (where provider keys live).
+  const shell = "<!DOCTYPE html><html><head><meta charset='utf-8'><title>Презентация</title>"
+    + "<style>html,body{margin:0;height:100%;background:#fff}iframe{border:0;width:100%;height:100%;display:block}</style>"
+    + "</head><body><iframe sandbox='allow-scripts allow-modals'></iframe>"
+    + "<script>document.querySelector('iframe').srcdoc=" + jsString(window._revealHtml) + ";<\/script>"
+    + "</body></html>";
+  const url = URL.createObjectURL(new Blob([shell], {type:"text/html;charset=utf-8"}));
+  window.open(url, "_blank");
+  setTimeout(function(){ URL.revokeObjectURL(url); }, 60000);
 }
 
 // ════════════════════════════════════════════════════════════════
@@ -6821,7 +6844,7 @@ function renderChatList(){
     div.onmouseover=()=>{if(c.id!==activeChatId)div.style.background="#13131a";};
     div.onmouseout=()=>{if(c.id!==activeChatId)div.style.background="";};
     div.onclick=()=>switchChat(c.id);
-    div.innerHTML=`<span style="flex:1;font-size:13px;color:#475569;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">💬 ${escHtml(c.title)}</span><button onclick="deleteChat('${c.id}',event)" style="background:none;border:none;color:#374151;font-size:14px;cursor:pointer;flex-shrink:0">🗑</button>`;
+    div.innerHTML=`<span style="flex:1;font-size:13px;color:#475569;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">💬 ${escHtml(c.title)}</span><button onclick="deleteChat(${escAttr(jsString(c.id))},event)" style="background:none;border:none;color:#374151;font-size:14px;cursor:pointer;flex-shrink:0">🗑</button>`;
     el.appendChild(div);
   });
 }
@@ -6838,8 +6861,19 @@ function closeVizModal(){
 }
 
 function vizPrint(){
-  const w=window.open("","_blank");
-  if(w){ w.document.write(_vizHtml); w.document.close(); setTimeout(()=>w.print(),500); }
+  if(!_vizHtml) return;
+  // Model-generated HTML must never run in the app's origin: it could read
+  // provider keys from localStorage. Print it from a sandboxed frame instead.
+  const frame=document.createElement("iframe");
+  frame.setAttribute("sandbox","allow-scripts allow-modals");
+  frame.style.cssText="position:fixed;right:0;bottom:0;width:0;height:0;border:0;visibility:hidden";
+  // Print hook lives in <head> so unterminated tags in model output cannot
+  // swallow it and leave the print dialog waiting forever.
+  frame.srcdoc="<!DOCTYPE html><html><head><meta charset='utf-8'>"
+    +"<script>window.addEventListener('load',function(){setTimeout(function(){window.print();},400);});<\/script>"
+    +"</head><body>"+_vizHtml+"</body></html>";
+  document.body.appendChild(frame);
+  setTimeout(function(){ frame.remove(); },60000);
 }
 
 function vizDownloadHtml(){
@@ -6924,29 +6958,17 @@ ${text.slice(0, 3000)}
       _vizHtml = cleaned;
     }
 
-    // Рендерим напрямую в div через Shadow DOM (изолированно)
+    // Рендерим в sandboxed iframe: HTML приходит от модели и не должен
+    // исполняться в origin приложения, где лежат API-ключи.
     document.getElementById("vizTitle").textContent = "🎨 " + title;
     const container = document.getElementById("vizContent");
     container.innerHTML = "";
 
-    // Создаём изолированный контейнер
-    const host = document.createElement("div");
-    host.style.cssText = "width:100%;min-height:500px;overflow:auto";
-    container.appendChild(host);
-
-    try{
-      // Shadow DOM для изоляции стилей
-      const shadow = host.attachShadow({mode:"open"});
-      shadow.innerHTML = _vizHtml;
-
-      // Если Shadow DOM не сработал — fallback на обычный div
-      if(!shadow.innerHTML){
-        host.innerHTML = _vizHtml;
-      }
-    }catch(e){
-      // Fallback — вставляем напрямую
-      host.innerHTML = _vizHtml;
-    }
+    const frame = document.createElement("iframe");
+    frame.setAttribute("sandbox","allow-scripts allow-modals");
+    frame.style.cssText = "width:100%;min-height:600px;border:0;background:#fff;display:block";
+    frame.srcdoc = "<!DOCTYPE html><html><head><meta charset='utf-8'></head><body>"+_vizHtml+"</body></html>";
+    container.appendChild(frame);
 
     showToast("✅ Визуализация готова!");
 
@@ -7235,10 +7257,10 @@ function showPdfInteractiveEditor(imgUrl, answers, pdfFile, imgFile){
       <div id="pdfWordBank" style="width:160px;background:#0f172a;padding:12px 8px;overflow-y:auto;flex-shrink:0">
         <div style="color:#94a3b8;font-size:11px;margin-bottom:8px;text-align:center">Перетащи слово на PDF</div>
         ${answers.map((a,i)=>`
-          <div draggable="true" data-idx="${i}" data-val="${a.val}" 
+          <div draggable="true" data-idx="${i}" data-val="${escAttr(a.val)}"
             style="background:#6366f1;color:#fff;padding:6px 8px;border-radius:6px;margin-bottom:6px;font-size:13px;font-weight:600;cursor:grab;text-align:center;user-select:none"
             ondragstart="pdfDragStart(event)">
-            ${a.val}
+            ${escHtml(a.val)}
           </div>`).join("")}
       </div>
       <!-- Правая панель: изображение PDF -->
@@ -8055,8 +8077,6 @@ function renderFactsList(){
       + '</div>';
   }).join("");
 }
-
-function escHtml(s){ return String(s).replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;"); }
 
 // Удалить факт
 function deleteFact(i){
